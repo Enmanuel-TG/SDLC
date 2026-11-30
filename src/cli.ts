@@ -1,8 +1,10 @@
 import { parseArgs } from "node:util";
 import { loadConfig } from "./config.ts";
-import { collectContext, resolveSource, type SourceKind } from "./pipeline.ts";
+import { fitWithCodeMode } from "./codemode.ts";
+import { collectContext, resolveSource, resumeInstructions, scaleNote, type SourceKind } from "./pipeline.ts";
 import { runOrchestrator, runReviewOnly, runSecurityOnly } from "./orchestrator.ts";
 import {
+  clearResume,
   emitReport,
   FAIL_THRESHOLD,
   maxLevel,
@@ -17,7 +19,7 @@ Usage: sdlc <command> [options]
 
 Commands
   init        Copy sdlc.config.json + prompts/ into this project
-  run         Orchestrator: optional think, then review ∥ security
+  run         Review ∥ security
   review      Code review only
   security    Security review only
 
@@ -30,7 +32,6 @@ Options
   --config <path>       default sdlc.config.json
   --out <dir>           report directory
   --fail-on <none|critical|high|medium>
-  --think / --no-think  override orchestrator.useThink (run only)
   --force               overwrite files on init
   --json                print JSON
   -h, --help
@@ -53,8 +54,6 @@ async function main() {
       config: { type: "string", default: "sdlc.config.json" },
       out: { type: "string" },
       "fail-on": { type: "string" },
-      think: { type: "boolean" },
-      "no-think": { type: "boolean" },
       force: { type: "boolean", default: false },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
@@ -83,14 +82,42 @@ async function main() {
   if (source === "raw" && !rawText?.trim()) throw new Error('source=raw needs --raw or trailing text');
   if (source === "files" && !(values.file?.length)) throw new Error("source=files needs --file");
 
-  const ctx = await collectContext({
+  const collected = await collectContext({
     source: source as SourceKind,
     base: values.base,
     files: values.file,
     raw: rawText,
     maxDiffChars: config.pipeline.maxDiffChars,
   });
-  log(`${ctx.meta} files=${ctx.changedFiles.length} secrets=${ctx.secretHits.length}`);
+  const ctx = await fitWithCodeMode(collected, {
+    config,
+    engineOverride: values.engine,
+    maxDiffChars: config.pipeline.maxDiffChars,
+  });
+  collected.held = undefined;
+  log(`${ctx.meta} files=${ctx.changedFiles.length} omitted=${ctx.omittedFiles.length} secrets=${ctx.secretHits.length}`);
+
+  if (ctx.scale === "huge" && !ctx.text.trim()) {
+    const md = resumeInstructions(ctx);
+    await emitReport(outDir, "resume", { scale: ctx.scale, totalChars: ctx.totalChars, files: ctx.changedFiles }, md);
+    process.stdout.write(md);
+    log("diff enorme: no se envió al modelo ni se guardó el contenido");
+    process.exitCode = 2;
+    return;
+  }
+
+  if (ctx.scale === "split" || (ctx.scale === "huge" && ctx.omittedFiles.length)) {
+    const md = resumeInstructions(ctx);
+    await emitReport(
+      outDir,
+      "resume",
+      { scale: ctx.scale, totalChars: ctx.totalChars, pending: ctx.omittedFiles },
+      md,
+    );
+    log(`instrucciones en ${outDir}/resume.md`);
+  } else {
+    await clearResume(outDir);
+  }
 
   let exitCode = 0;
   const print = (data: unknown, md: string) => {
@@ -100,7 +127,7 @@ async function main() {
   switch (command) {
     case "review": {
       const result = await runReviewOnly(config, ctx, values.engine);
-      const md = renderReview(result);
+      const md = `${scaleNote(ctx)}${renderReview(result)}`;
       await emitReport(outDir, "review", result, md);
       print(result, md);
       log(`saved ${outDir}/review.md`);
@@ -109,7 +136,7 @@ async function main() {
     }
     case "security": {
       const result = await runSecurityOnly(config, ctx, values.engine);
-      const md = renderSecurity(result);
+      const md = `${scaleNote(ctx)}${renderSecurity(result)}`;
       await emitReport(outDir, "security", result, md);
       print(result, md);
       log(`saved ${outDir}/security.md`);
@@ -117,14 +144,12 @@ async function main() {
       break;
     }
     case "run": {
-      const useThink = values.think ? true : values["no-think"] ? false : undefined;
       const report = await runOrchestrator({
         config,
         ctx,
         engineOverride: values.engine,
-        useThink,
       });
-      const md = renderRun(report);
+      const md = `${scaleNote(ctx)}${renderRun(report)}`;
       await emitReport(outDir, "run", report, md);
       print(report, md);
       log(`saved ${outDir}/run.md`);

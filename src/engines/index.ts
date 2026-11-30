@@ -6,10 +6,8 @@ import { anthropicEngine } from "./anthropic.ts";
 import type { Schema } from "../schema.ts";
 import { reviewSchema } from "../agents/review.ts";
 import { securitySchema } from "../agents/security.ts";
-import { thinkSchema } from "../agents/think.ts";
 
 const ROLE_SCHEMA: Record<RoleName, Schema> = {
-  think: thinkSchema,
   review: reviewSchema,
   security: securitySchema,
 };

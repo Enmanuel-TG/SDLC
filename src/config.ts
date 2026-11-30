@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 
-export type RoleName = "think" | "review" | "security";
+export type RoleName = "review" | "security";
 
 export type EngineConfig =
   | { type: "mock" }
@@ -11,11 +11,11 @@ export type EngineConfig =
 export type SdlcConfig = {
   engines: Record<string, EngineConfig>;
   roles: Record<RoleName, { engine: string; model: string }>;
-  orchestrator: { useThink: boolean; parallel: Array<"review" | "security"> };
+  orchestrator: { parallel: Array<"review" | "security"> };
   pipeline: { defaultSource: string; maxDiffChars: number };
   failOn: "none" | "critical" | "high" | "medium";
   outDir: string;
-  prompts?: Partial<Record<RoleName | "orchestrator", string>>;
+  prompts?: Partial<Record<RoleName, string>>;
 };
 
 const DEFAULTS: SdlcConfig = {
@@ -25,11 +25,10 @@ const DEFAULTS: SdlcConfig = {
     anthropic: { type: "anthropic", apiKeyEnv: "ANTHROPIC_API_KEY" },
   },
   roles: {
-    think: { engine: "mock", model: "default" },
     review: { engine: "mock", model: "default" },
     security: { engine: "mock", model: "default" },
   },
-  orchestrator: { useThink: false, parallel: ["review", "security"] },
+  orchestrator: { parallel: ["review", "security"] },
   pipeline: { defaultSource: "unstaged", maxDiffChars: 120_000 },
   failOn: "none",
   outDir: ".sdlc/reports",

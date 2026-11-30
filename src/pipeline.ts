@@ -11,12 +11,20 @@ const execFileAsync = promisify(execFile);
 
 export type SourceKind = "unstaged" | "staged" | "branch" | "files" | "raw";
 
+/** ok: cabe. moderate: se pasa un poco, se revisa. split: se puede, pero dividirlo sale caro. huge: no se lee ni se guarda. */
+export type DiffScale = "ok" | "moderate" | "split" | "huge";
+
 export type ContextPackage = {
   source: SourceKind;
   text: string;
   changedFiles: string[];
+  omittedFiles: string[];
   secretHits: string[];
   meta: string;
+  scale: DiffScale;
+  totalChars: number;
+  /** Full redacted diff, only while Code Mode selects a slice. Never sent to a model. */
+  held?: string;
 };
 
 export type PipelineOptions = {
@@ -43,6 +51,180 @@ export const SECRET_PATTERNS: Array<[string, RegExp]> = [
 export function truncate(text: string, max: number, label = "content"): string {
   if (text.length <= max) return text;
   return `${text.slice(0, max)}\n\n[... ${label} truncated: ${text.length - max} more characters ...]`;
+}
+
+/** Por encima de esto el diff no se manda ni se escribe. ponytail: tope fijo; el presupuesto cómodo sigue siendo maxDiffChars. */
+export const SPLIT_CEILING = 1_000_000;
+
+const ENTRY_FILE = /(?:^|\/)(?:index|main)\.[a-z0-9]+$/i;
+
+export function classifyScale(total: number, max: number): DiffScale {
+  if (total <= max) return "ok";
+  if (total <= max * 2) return "moderate";
+  if (total <= SPLIT_CEILING) return "split";
+  return "huge";
+}
+
+export type DiffPiece = { file: string; body: string };
+
+function fileFromGit(body: string): string {
+  const named = body.match(/^diff --git a\/(.+?) b\//);
+  return named?.[1] ?? "(diff)";
+}
+
+export function splitPieces(text: string): DiffPiece[] {
+  if (!text.trim()) return [];
+  if (text.includes("diff --git ")) {
+    return text
+      .split(/(?=^diff --git )/m)
+      .filter((part) => part.trim())
+      .map((body) => ({ file: fileFromGit(body), body }));
+  }
+  if (text.startsWith("### ") || text.includes("\n### ")) {
+    return text
+      .split(/(?=^### )/m)
+      .filter((part) => part.trim())
+      .map((body) => ({ file: body.match(/^### (.+)/)?.[1] ?? "(file)", body }));
+  }
+  return [{ file: "(input)", body: text }];
+}
+
+/** El index/main más cercano a la raíz va primero: una pasada posterior no lo puede perder. */
+function pinEntry(pieces: DiffPiece[]): DiffPiece[] {
+  let best = -1;
+  let bestRank = Infinity;
+  pieces.forEach((piece, index) => {
+    if (!ENTRY_FILE.test(piece.file)) return;
+    const rank = piece.file.split("/").length;
+    if (rank < bestRank) {
+      bestRank = rank;
+      best = index;
+    }
+  });
+  if (best <= 0) return pieces;
+  const next = pieces.slice();
+  const [hit] = next.splice(best, 1);
+  next.unshift(hit!);
+  return next;
+}
+
+export function packPieces(pieces: DiffPiece[], max: number): { text: string; omittedFiles: string[] } {
+  const included: string[] = [];
+  const omittedFiles: string[] = [];
+  let used = 0;
+  for (const piece of pinEntry(pieces)) {
+    const body = piece.body.endsWith("\n") ? piece.body : `${piece.body}\n`;
+    if (used + body.length <= max) {
+      included.push(body);
+      used += body.length;
+      continue;
+    }
+    if (!included.length) {
+      included.push(truncate(body, max, piece.file));
+      used = max;
+      continue;
+    }
+    omittedFiles.push(piece.file);
+  }
+  return { text: included.join(""), omittedFiles };
+}
+
+/** Entry file first, then the paths the sandbox returned. Unknown names are ignored. */
+export function choosePieces(pieces: DiffPiece[], wanted: string[]): DiffPiece[] {
+  const byFile = new Map(pieces.map((piece) => [piece.file, piece]));
+  const chosen: DiffPiece[] = [];
+  const seen = new Set<string>();
+  const add = (piece?: DiffPiece) => {
+    if (!piece || seen.has(piece.file)) return;
+    seen.add(piece.file);
+    chosen.push(piece);
+  };
+  const ordered = pinEntry(pieces);
+  if (ordered[0] && ENTRY_FILE.test(ordered[0].file)) add(ordered[0]);
+  for (const name of wanted) add(byFile.get(name));
+  return chosen.length ? chosen : ordered;
+}
+
+export function packChosen(
+  pieces: DiffPiece[],
+  wanted: string[],
+  max: number,
+): { text: string; omittedFiles: string[] } {
+  const chosen = choosePieces(pieces, wanted);
+  const packed = packPieces(chosen, max);
+  const skipped = new Set(packed.omittedFiles);
+  const included = new Set(chosen.filter((piece) => !skipped.has(piece.file)).map((piece) => piece.file));
+  return {
+    text: packed.text,
+    omittedFiles: pieces.map((piece) => piece.file).filter((file) => !included.has(file)),
+  };
+}
+
+export function applyBudget(
+  text: string,
+  files: string[],
+  max: number,
+): { text: string; omittedFiles: string[]; scale: DiffScale; totalChars: number } {
+  const totalChars = text.length;
+  const scale = classifyScale(totalChars, max);
+  if (scale === "huge") return { text: "", omittedFiles: files, scale, totalChars };
+  if (scale === "ok") return { text, omittedFiles: [], scale, totalChars };
+  const packed = packPieces(splitPieces(text), max);
+  return { text: packed.text, omittedFiles: packed.omittedFiles, scale, totalChars };
+}
+
+export function scaleNote(ctx: ContextPackage): string {
+  if (ctx.scale === "ok" || (ctx.scale === "huge" && !ctx.text)) return "";
+  const lines = [
+    ctx.scale === "huge"
+      ? "> El diff es enorme. Esta pasada solo cubre un recorte elegido por código. El resto no se guardó."
+      : "> El proceso terminó. Este diff se pasa del tamaño cómodo: busca la manera de que los pull requests sean más fáciles de leer.",
+  ];
+  if (ctx.omittedFiles.length) lines.push(`> En esta pasada no entraron: ${ctx.omittedFiles.join(", ")}.`);
+  if (ctx.scale === "split" || ctx.scale === "huge") {
+    lines.push("> Para seguir, lee `resume.md` en esta misma carpeta. Ahí quedó en qué archivos se detuvo.");
+  }
+  return `${lines.join("\n")}\n\n`;
+}
+
+function quoteFile(file: string): string {
+  return /^[A-Za-z0-9._@/+:-]+$/.test(file) ? `--file ${file}` : `--file '${file.replaceAll("'", `'\\''`)}'`;
+}
+
+/** Instrucciones cortas para el agente. Nunca incluye el diff. */
+export function resumeInstructions(ctx: ContextPackage): string {
+  if (ctx.scale === "huge" && !ctx.text) {
+    const files = ctx.changedFiles.length ? ctx.changedFiles.map((file) => `- ${file}`).join("\n") : "- (sin nombres)";
+    return `# sdlc se detuvo
+
+El diff tiene ${ctx.totalChars} caracteres. No puedo leer ni guardar tanto contexto.
+
+## Archivos
+${files}
+
+Parte el cambio en pull requests más chicos y vuelve a correr sdlc.
+`;
+  }
+
+  const reviewed = ctx.changedFiles.filter((file) => !ctx.omittedFiles.includes(file));
+  const pending = ctx.omittedFiles;
+  const next = pending.length
+    ? `Sigue solo con los pendientes. No vuelvas a leer los revisados.\n\n\`\`\`bash\nsdlc run --source files ${pending.map(quoteFile).join(" ")}\n\`\`\``
+    : `Se revisó el inicio de un solo bloque (${ctx.text.length} caracteres de ${ctx.totalChars}). El resto no se guardó. Parte ese bloque por archivos y vuelve a correr sdlc.`;
+
+  return `# sdlc resume
+
+El diff tiene ${ctx.totalChars} caracteres. Se puede ejecutar, pero dividirlo en una sola lectura sale caro. Esta pasada cubrió lo que cabe.
+
+## Revisado
+${reviewed.length ? reviewed.map((file) => `- ${file}`).join("\n") : "- (inicio del bloque)"}
+
+## Pendiente
+${pending.length ? pending.map((file) => `- ${file}`).join("\n") : "- (sin archivos nombrados)"}
+
+## Siguiente
+${next}
+`;
 }
 
 export function redactSecrets(text: string): string {
@@ -114,7 +296,7 @@ export async function collectContext(opts: PipelineOptions): Promise<ContextPack
         const abs = join(cwd, f);
         if (!existsSync(abs)) continue;
         const body = await readFile(abs, "utf8");
-        chunks.push(`### ${f}\n${truncate(body, 20_000, f)}`);
+        chunks.push(`### ${f}\n${body}`);
       }
       text = chunks.join("\n\n");
       changedFiles = files;
@@ -149,9 +331,20 @@ export async function collectContext(opts: PipelineOptions): Promise<ContextPack
 
   changedFiles = filterSensitiveFiles(changedFiles);
   const secretHits = scanForSecrets(text);
-  text = truncate(redactSecrets(text), max, "diff");
+  const redacted = redactSecrets(text);
+  const budget = applyBudget(redacted, changedFiles, max);
 
-  return { source: opts.source, text, changedFiles, secretHits, meta };
+  return {
+    source: opts.source,
+    text: budget.text,
+    changedFiles,
+    omittedFiles: budget.omittedFiles,
+    secretHits,
+    meta: `${meta} scale=${budget.scale} chars=${budget.totalChars}`,
+    scale: budget.scale,
+    totalChars: budget.totalChars,
+    held: budget.scale === "ok" ? undefined : redacted,
+  };
 }
 
 export function resolveSource(value: string | undefined, fallback: string): SourceKind {
