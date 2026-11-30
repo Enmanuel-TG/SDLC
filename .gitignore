@@ -1,0 +1,6 @@
+node_modules/
+.sdlc/
+dist/
+*.log
+.env
+.env.local

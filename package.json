@@ -1,0 +1,20 @@
+{
+  "name": "sdlc",
+  "version": "0.1.0",
+  "description": "Local modular SDLC assistant: pipeline + mini-rig + review/security orchestrator",
+  "type": "module",
+  "bin": {
+    "sdlc": "./bin/sdlc.mjs"
+  },
+  "scripts": {
+    "sdlc": "node --strip-types src/cli.ts",
+    "install:cli": "./scripts/install.sh",
+    "test": "node --strip-types --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {},
+  "dependencies": {}
+}
