@@ -16,10 +16,10 @@ Local, modular SDLC assistant in **TypeScript**: gather context deterministicall
 |---|---|
 | Engines | **Multi-engine** (cursor, anthropic, codex-like HTTP/CLI, mock, …) |
 | Agent runtime | **Mini-rig propio** — no dependency on `githubnext/rig` |
-| Sandbox / Code Mode | **Out of v1** — revisit only if huge contexts force a typed summarize step |
-| v1 agents | **Orchestrator (think)** + **review** + **security** |
+| Sandbox / Code Mode | Local Code Mode when the diff exceeds the budget. The model writes JS; `node:vm` runs it against `files` / `entry` / `hunk` and returns paths. Workers see only that slice. Cloudflare `DynamicWorkerExecutor` is the later swap (needs a Worker). |
+| v1 agents | **review** + **security**, fanned out by the orchestrator |
 | Config | JSON for engines/roles/orchestration; **prompts in separate files** |
-| Model routing | Optional **powerful “think”** model; **smaller workers** for review/security in parallel |
+| Model routing | **Smaller workers** for review/security in parallel |
 | Dependencies | Few, pinned, auditable; prefer Node stdlib + CLI/`fetch`; ask before adding any package |
 
 ---
@@ -85,18 +85,14 @@ Selection: config roles + CLI/env overrides (`--engine`, env vars). Multi-engine
 
 ### 3. Orchestrator + agents
 
-**Orchestrator (“think”)** — optional powerful model:
+The orchestrator does not call a model. It runs the workers and merges their reports.
 
-- May prioritize files, split work, or merge/triage findings into a go/no-go
-- Speaks **typed JSON only** (e.g. `{ focusFiles: string[] }` or a final verdict object)
-- Does **not** run git, read arbitrary disk, or edit code
-
-**Workers (small models), v1:**
+**Workers, v1:**
 
 - `review` — correctness, edge cases, maintainability, scope; severity + file:line + suggestion
-- `security` — OWASP-oriented review of the same (or focused) context; secrets/deps signals from pipeline when available
+- `security` — OWASP-oriented review of the same context; secrets/deps signals from pipeline when available
 
-Default: run **review ∥ security** in parallel on the pipeline package (or on think-selected slices). Orchestrator merges results.
+Default: run **review ∥ security** in parallel on the pipeline package.
 
 ### 4. Surfaces — `src/cli.ts`, `src/mcp.ts`
 
@@ -105,9 +101,11 @@ Default: run **review ∥ security** in parallel on the pipeline package (or on 
 - Reports under `.sdlc/reports/` as `.json` + `.md` (paths configurable later)
 - Optional `--fail-on` for CI gating when severities warrant it
 
-### 5. Sandbox — not in v1
+### 5. Code Mode — `src/codemode.ts`
 
-Documented for later: isolated runner with a tiny SDK if truncation alone is not enough. **No `agent runners` inside a sandbox.** Until then, aligerar carga = pipeline limits + think/worker split + parallel workers.
+When the diff does not fit, the review engine writes a function. The host runs it in `node:vm` with `files()`, `entry()`, and `hunk(path)`. The function returns paths. The pipeline packs those paths, always keeping the entry file, and drops the rest. Review and security see only the slice. A diff that fits skips this step. `mock` keeps the deterministic cut and does not call a model.
+
+`node:vm` is not Cloudflare's isolate. `DynamicWorkerExecutor` replaces this runner when the CLI runs inside a Worker. No agent runs inside the sandbox.
 
 ---
 
@@ -125,12 +123,10 @@ Holds engines, role → engine/model, orchestration flags, timeouts, fail-on. Ex
     "mock": { "type": "mock" }
   },
   "roles": {
-    "think": { "engine": "anthropic", "model": "powerful-model-id" },
     "review": { "engine": "cursor", "model": "default" },
     "security": { "engine": "cursor", "model": "default" }
   },
   "orchestrator": {
-    "useThink": true,
     "parallel": ["review", "security"]
   },
   "pipeline": {
@@ -142,7 +138,7 @@ Holds engines, role → engine/model, orchestration flags, timeouts, fail-on. Ex
 
 ### Prompts — separate files
 
-e.g. `prompts/orchestrator.md`, `prompts/review.md`, `prompts/security.md`.
+e.g. `prompts/review.md`, `prompts/security.md`.
 
 Code loads paths from config or convention; iterating prompts must not require rewriting TypeScript schemas every time (schemas stay in code or sibling schema files).
 
@@ -156,13 +152,12 @@ Code loads paths from config or convention; iterating prompts must not require r
 ├── tsconfig.json
 ├── sdlc.config.json          # or config/sdlc.json
 ├── prompts/
-│   ├── orchestrator.md
 │   ├── review.md
 │   └── security.md
 └── src/
     ├── pipeline.ts           # sources + redaction + limits
     ├── rig.ts                # mini-rig: invoke, validate, repair, timeout
-    ├── orchestrator.ts       # think + fan-out workers + merge
+    ├── orchestrator.ts       # fan-out workers + merge
     ├── engines/
     │   ├── cursor.ts
     │   ├── anthropic.ts
@@ -208,7 +203,7 @@ Security prompts stay evidence-oriented (pipeline hits + diff), no secret echo.
 
 1. Package skeleton + **mock** engine + pipeline (`raw` / `staged`) + **review** end-to-end offline.
 2. **security** worker + parallel run + merged report.
-3. **Orchestrator** + `useThink` path (typed focus/merge).
+3. **Orchestrator**: review ∥ security and a merged report.
 4. **cursor** + **anthropic** engines; config JSON + external prompts.
 5. CLI flags for source (`unstaged|staged|branch|files|raw`) and `--fail-on`.
 6. MCP tools mirroring CLI.
@@ -234,7 +229,6 @@ Each non-trivial piece leaves one runnable check (mock). No framework sprawl.
 - [ ] Exact untracked-file policy for `unstaged`
 - [ ] Zod vs hand-rolled JSON Schema in mini-rig
 - [ ] Package/CLI publish name
-- [ ] Whether think always runs or only when `useThink: true` / diff over threshold
 
 ---
 

@@ -1,8 +1,7 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ReviewResult } from "./agents/review.ts";
 import type { SecurityResult } from "./agents/security.ts";
-import type { ThinkResult } from "./agents/think.ts";
 
 const ICON: Record<string, string> = {
   blocker: "🛑",
@@ -68,16 +67,12 @@ ${r.checklist.map((x) => `- ${x}`).join("\n") || "_None._"}
 }
 
 export type RunReport = {
-  think?: ThinkResult;
   review?: ReviewResult;
   security?: SecurityResult;
 };
 
 export function renderRun(r: RunReport): string {
   const parts = [`# SDLC run\n`];
-  if (r.think) {
-    parts.push(`## Triage (think)\n${r.think.notes}\n\nFocus: ${r.think.focusFiles.join(", ") || "(all)"}\n`);
-  }
   if (r.review) parts.push(renderReview(r.review), "\n---\n");
   if (r.security) parts.push(renderSecurity(r.security));
   return parts.join("\n");
@@ -87,6 +82,12 @@ export async function emitReport(outDir: string, name: string, data: unknown, ma
   await mkdir(outDir, { recursive: true });
   await writeFile(join(outDir, `${name}.json`), JSON.stringify(data, null, 2));
   await writeFile(join(outDir, `${name}.md`), markdown);
+}
+
+/** A later small run must not leave the previous handoff in place. */
+export async function clearResume(outDir: string): Promise<void> {
+  await rm(join(outDir, "resume.md"), { force: true });
+  await rm(join(outDir, "resume.json"), { force: true });
 }
 
 /** Unified severity rank for --fail-on (maps both scales). */

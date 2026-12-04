@@ -130,7 +130,7 @@ Sin ese catálogo, un generador único estilo Django produce mapas inútiles o m
 | Pieza v1 | Uso futuro |
 |---|---|
 | Pipeline `files` / `raw` | Acotar review a paths que el mapa marca |
-| Orchestrator think | Leer raíz + un nodo, no todo el diff |
+| Pipeline budget | Leer raíz + un nodo, no todo el diff |
 | Agent tipo inception | Borrador de MDs **vía el adaptador detectado** |
 
 v1 primero (review + security). Esto después.

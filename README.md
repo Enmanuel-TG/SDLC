@@ -1,6 +1,6 @@
 # sdlc
 
-Local modular SDLC assistant (v1): **pipeline → mini-rig → review ∥ security** (optional think).
+Local modular SDLC assistant (v1): **pipeline → mini-rig → review ∥ security**.
 
 See [AGENT.md](./AGENT.md) for architecture. Future AI project-prep: [docs/v2-ai-project-prep.md](./docs/v2-ai-project-prep.md).
 
@@ -33,7 +33,7 @@ sdlc init
 sdlc run --engine mock --source unstaged
 ```
 
-`sdlc init` copies `sdlc.config.json` + `prompts/` and adds `.sdlc/` to `.gitignore`.
+`sdlc init` copies `sdlc.config.json` + `prompts/` and adds `.sdlc/` to `.gitignore`. The `sdlc` command always runs the code in this repo, so pulling here updates the CLI. A project that already has those copies needs `sdlc init --force` to replace them. That overwrites `sdlc.config.json`, `prompts/review.md`, and `prompts/security.md`. Leave the rest of `prompts/` alone if the project uses that folder for something else. Delete a leftover `prompts/orchestrator.md`; nothing reads it.
 
 With Cursor (after `agent login`):
 
@@ -45,7 +45,7 @@ sdlc run --engine cursor --source unstaged
 
 ```bash
 sdlc init
-sdlc run [--think] [--engine mock|cursor|anthropic] [--source unstaged|staged|branch|files|raw]
+sdlc run [--engine mock|cursor|anthropic] [--source unstaged|staged|branch|files|raw]
 sdlc review …
 sdlc security …
 ```
@@ -86,19 +86,10 @@ sdlc security review --engine cursor
 
 Ahí `security` es el comando y `review` sobra. Para ambos usa `run`.
 
-Opcional solo en `run`:
-
-| Flag | Efecto |
-|---|---|
-| `--think` | Antes del paralelo, un modelo “think” puede priorizar archivos |
-| `--no-think` | Apaga think aunque el config diga `useThink: true` |
-
 Flujo interno de `run`:
 
 ```text
 pipeline (1 vez)
-    │
-    ├── (opcional) think
     │
     ├── review  ─┐
     │            ├─ en paralelo ──► .sdlc/reports/run.md
@@ -106,6 +97,42 @@ pipeline (1 vez)
 ```
 
 `review` o `security` solos = mismo pipeline, pero un solo agente y su propio reporte (`review.md` / `security.md`).
+
+El pipeline junta el diff en Node antes de llamar a un modelo: git, quita `.env` y llaves, redacta secretos. Review y security solo juzgan ese paquete. No aplican parches.
+
+Para revisar una rama contra `main`, párate en esa rama y compara. Entran los commits que `main` no tiene. Lo que no está commiteado no entra.
+
+```bash
+git checkout la-rama
+sdlc run --engine cursor --source branch --base main
+```
+
+Si `main` no existe, git falla en silencio y el review sale vacío. Sin `prompts/review.md` y `prompts/security.md` en esa carpeta (`sdlc init`), el comando se cae al leer el prompt. Con `--engine cursor` hace falta `agent` instalado y `agent login`.
+
+### Tamaño del diff
+
+El tope cómodo es `pipeline.maxDiffChars` (120.000). El pipeline mide el diff ya redactado y elige una escala:
+
+| Escala | Tamaño | Qué pasa |
+|---|---|---|
+| cabe | hasta 120.000 | Se revisa entero. |
+| se pasa un poco | hasta el doble | Revisa lo que cabe, por archivo entero. Arriba del reporte pide pull requests más fáciles de leer y nombra lo que no entró. |
+| partirlo sale caro | hasta 1.000.000 | Igual, y escribe `.sdlc/reports/resume.md`: qué archivos ya vio, cuáles faltan y cómo seguir. El diff no va en ese archivo. |
+| enorme | más de 1.000.000 | No guarda el diff. Si Code Mode arma un recorte, revisa solo eso y deja `resume.md`. Si no queda texto, no llama al modelo y sale con código 2. |
+
+Si el diff trae un `index` o un `main`, ese archivo va en la pasada aunque quede al final.
+
+### Code Mode
+
+Corre solo cuando el diff no cabe y el engine no es `mock`. El modelo recibe la lista de archivos, no el diff, y devuelve una función. Esa función corre aislada, sin disco y sin red, con tres llamadas:
+
+- `files()` — ruta y tamaño
+- `entry()` — el `index` o `main`
+- `hunk(path)` — el diff de un archivo, con tope
+
+Solo valen rutas que ya estaban en el diff. El pipeline arma el recorte y review y security ven eso. Si la función falla, corta por archivo como en la tabla de arriba. `mock` no llama al modelo: usa ese corte directo.
+
+El aislado es `node:vm` dentro de este CLI. El executor de Cloudflare (`DynamicWorkerExecutor`) pide un Worker y una cuenta; no corre aquí. El contrato es el mismo, por si más adelante se cambia el runner.
 
 ### `--source` y `--base`: qué va con qué
 
@@ -163,8 +190,8 @@ sdlc review --engine cursor --source staged
 # Solo security, mock (offline)
 sdlc security --engine mock --source unstaged
 
-# run con triage + gate de CI
-sdlc run --think --source branch --base main --engine cursor --fail-on high
+# run con gate de CI
+sdlc run --source branch --base main --engine cursor --fail-on high
 ```
 
 ---
@@ -183,7 +210,6 @@ El default del repo usa Cursor así:
 
 | Rol | Engine | Model (ejemplo) |
 |---|---|---|
-| `think` | `cursor` | `cursor-grok-4.6-high` |
 | `review` | `cursor` | `composer-2.5` |
 | `security` | `cursor` | `composer-2.5` |
 

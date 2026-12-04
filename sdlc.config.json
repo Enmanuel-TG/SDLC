@@ -5,12 +5,10 @@
     "mock": { "type": "mock" }
   },
   "roles": {
-    "think": { "engine": "cursor", "model": "cursor-grok-4.6-high" },
     "review": { "engine": "cursor", "model": "composer-2.5" },
     "security": { "engine": "cursor", "model": "composer-2.5" }
   },
   "orchestrator": {
-    "useThink": false,
     "parallel": ["review", "security"]
   },
   "pipeline": {
